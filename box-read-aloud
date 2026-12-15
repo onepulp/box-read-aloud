@@ -17,9 +17,9 @@ if [[ ! -s "$TMP_IMG" ]]; then
   exit 0
 fi
 
-OCR_TEXT=$(/Users/onepulp/.local/bin/box-ocr "$TMP_IMG")
+OCR_TEXT=$("$HOME/.local/bin/box-ocr" "$TMP_IMG")
 if [[ -z "${OCR_TEXT// /}" ]]; then
   exit 0
 fi
 
-/Users/onepulp/.local/bin/box-read-tts "$OCR_TEXT"
+"$HOME/.local/bin/box-read-tts" "$OCR_TEXT"

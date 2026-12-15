@@ -48,7 +48,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
     private var audioPlayer: AVAudioPlayer?
     private var currentFileURL: URL?
 
-    private let ttsRunner = "/Users/onepulp/.local/bin/box-read-aloud"
+    private let ttsRunner = "\(NSHomeDirectory())/.local/bin/box-read-aloud"
     private let queueDir = "/tmp/box_read_queue"
     private let keychainService = "box-read-aloud-gcloud-tts"
     private let keyCodePref = "hotKeyCode"
@@ -362,7 +362,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
 
     @objc private func noopAction() {}
     @objc private func openOutLoudAction() {
-        let url = URL(fileURLWithPath: "/Users/onepulp/Applications/Out Loud.app")
+        let homeApp = URL(fileURLWithPath: "\(NSHomeDirectory())/Applications/Out Loud.app")
+        let sysApp = URL(fileURLWithPath: "/Applications/Out Loud.app")
+        let url = FileManager.default.fileExists(atPath: homeApp.path) ? homeApp : sysApp
         NSWorkspace.shared.open(url)
     }
     @objc private func startReadingAction() { startReading() }
@@ -384,7 +386,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
         stopSpeaking()
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        task.arguments = ["-c", "/Users/onepulp/.local/bin/box-read-tts \"$(/usr/bin/pbpaste)\" >/dev/null 2>&1 &"]
+        task.arguments = ["-c", "\"\(NSHomeDirectory())/.local/bin/box-read-tts\" \"$(/usr/bin/pbpaste)\" >/dev/null 2>&1 &"]
         try? task.run()
     }
 

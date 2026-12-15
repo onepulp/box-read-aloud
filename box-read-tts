@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""
+Box Read Aloud TTS runner.
+
+Reads text from TTS_INPUT env var or first CLI argument, stops any active
+afplay playback, cleans/chunks text, and speaks via Google Cloud TTS
+(en-US-Chirp3-HD-Aoede) when online + configured in macOS Keychain, falling
+back to local Out Loud (Kokoro-82M) when offline or unconfigured.
+"""
+
+import base64
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+KEYCHAIN_SERVICE = "box-read-aloud-gcloud-tts"
+DEFAULT_GCLOUD_VOICE = "en-US-Chirp3-HD-Aoede"
+GCLOUD_LANG = "en-US"
+OUT_LOUD_URL = "http://127.0.0.1:51730/api/v1/audio/speech"
+OUT_LOUD_VOICE = "af_heart"
+PREFS_DOMAIN = "org.onepulp.box-read-aloud"
+QUEUE_DIR = "/tmp/box_read_queue"
+MAX_CHUNK_CHARS = 2500
+LOG_FILE = "/tmp/box_read_tts.log"
+
+
+def _log(msg: str) -> None:
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+    except OSError:
+        pass
+
+
+def get_api_key() -> str:
+    """Return Google Cloud TTS API key from env or macOS Keychain, or ''."""
+    env_key = os.environ.get("GOOGLE_TTS_API_KEY", "").strip()
+    if env_key:
+        return env_key
+
+    user = os.environ.get("USER", "onepulp")
+    try:
+        key = subprocess.check_output(
+            [
+                "/usr/bin/security",
+                "find-generic-password",
+                "-a",
+                user,
+                "-s",
+                KEYCHAIN_SERVICE,
+                "-w",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        return key
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+def clean_text(raw: str) -> str:
+    """Normalize OCR whitespace and line breaks into readable prose."""
+    # Join hyphenated line breaks from wrapped columns (e.g. "word-\nbreak")
+    text = re.sub(r"-\s*\n\s*", "", raw)
+    # Collapse single newlines into spaces, preserve paragraph breaks
+    text = re.sub(r"\r\n?", "\n", text)
+    text = re.sub(r"[ \t]*\n[ \t]*", " ", text)
+    text = re.sub(r"\s{2,}", " ", text)
+    return text.strip()
+
+
+def chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
+    """Split text into sentence-aligned chunks of at most max_chars."""
+    if len(text) <= max_chars:
+        return [text]
+
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    chunks: list[str] = []
+    current = ""
+
+    for sentence in sentences:
+        if len(sentence) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            # Hard-split oversized single sentence on spaces
+            words = sentence.split(" ")
+            for word in words:
+                candidate = f"{current} {word}".strip() if current else word
+                if len(candidate) <= max_chars:
+                    current = candidate
+                else:
+                    if current:
+                        chunks.append(current)
+                    current = word
+            continue
+
+        candidate = f"{current} {sentence}".strip() if current else sentence
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = sentence
+
+    if current:
+        chunks.append(current)
+
+    return chunks
+
+
+def get_pref(key: str, default: str) -> str:
+    """Read a preference from org.onepulp.box-read-aloud UserDefaults."""
+    try:
+        val = subprocess.check_output(
+            ["/usr/bin/defaults", "read", PREFS_DOMAIN, key],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
+        return val or default
+    except (subprocess.SubprocessError, OSError):
+        return default
+
+
+def synthesize_gcloud(text: str, api_key: str, voice_name: str) -> bytes:
+    """Synthesize speech via Google Cloud TTS Chirp 3 HD and return WAV bytes."""
+    url = f"https://texttospeech.googleapis.com/v1/text:synthesize?key={api_key}"
+    payload = {
+        "input": {"text": text},
+        "voice": {
+            "languageCode": GCLOUD_LANG,
+            "name": voice_name,
+        },
+        "audioConfig": {
+            "audioEncoding": "LINEAR16",
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    audio_b64 = data.get("audioContent")
+    if not audio_b64:
+        raise RuntimeError("Missing audioContent in Google Cloud TTS response")
+    return base64.b64decode(audio_b64)
+
+
+def synthesize_out_loud(text: str) -> bytes:
+    """Synthesize speech via local Out Loud Kokoro-82M server (returns WAV)."""
+    payload = {
+        "voice": OUT_LOUD_VOICE,
+        "input": text,
+    }
+    req = urllib.request.Request(
+        OUT_LOUD_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read()
+
+
+def play_audio(audio_bytes: bytes, suffix: str = ".wav", rate: float = 1.0) -> int:
+    """Write audio bytes to a temp file and play with afplay. Returns exit code."""
+    fd, path = tempfile.mkstemp(prefix="box_read_", suffix=suffix)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(audio_bytes)
+        cmd = ["/usr/bin/afplay"]
+        if abs(rate - 1.0) > 0.01:
+            cmd.extend(["-q", "1", "-r", f"{rate:.2f}"])
+        cmd.append(path)
+        proc = subprocess.run(cmd, check=False)
+        return proc.returncode
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def is_menubar_app_running() -> bool:
+    """Return True if BoxReadAloud.app is running to handle live AVAudioPlayer playback."""
+    proc = subprocess.run(
+        ["/usr/bin/pgrep", "-x", "BoxReadAloud"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def clear_queue() -> None:
+    """Remove any pending queued WAV chunks."""
+    os.makedirs(QUEUE_DIR, exist_ok=True)
+    for path in glob.glob(os.path.join(QUEUE_DIR, "*.wav")):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def enqueue_audio(audio_bytes: bytes, index: int, batch_id: int) -> None:
+    """Atomically write a WAV chunk into QUEUE_DIR for BoxReadAloud.app."""
+    os.makedirs(QUEUE_DIR, exist_ok=True)
+    tmp_path = os.path.join(QUEUE_DIR, f".{batch_id}_{index:04d}.tmp")
+    final_path = os.path.join(QUEUE_DIR, f"{batch_id}_{index:04d}.wav")
+    with open(tmp_path, "wb") as f:
+        f.write(audio_bytes)
+    os.replace(tmp_path, final_path)
+
+
+def main() -> int:
+    # Stop any currently playing audio first (toggle/interrupt behavior)
+    subprocess.run(
+        ["/usr/bin/killall", "afplay"],
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    clear_queue()
+
+    raw_input = os.environ.get("TTS_INPUT")
+    if raw_input is None and len(sys.argv) > 1:
+        raw_input = sys.argv[1]
+    if not raw_input:
+        return 0
+
+    cleaned = clean_text(raw_input)
+    if not cleaned:
+        return 0
+
+    api_key = get_api_key()
+    voice_name = get_pref("gcloudVoice", DEFAULT_GCLOUD_VOICE)
+    try:
+        rate = float(get_pref("speakingRate", "1.0"))
+        rate = max(0.5, min(2.0, rate))
+    except ValueError:
+        rate = 1.0
+    chunks = chunk_text(cleaned)
+    use_app_player = is_menubar_app_running()
+    batch_id = int(time.time() * 1000)
+
+    for idx, chunk in enumerate(chunks):
+        audio_bytes = None
+        audio_suffix = ".wav"
+        if api_key:
+            try:
+                audio_bytes = synthesize_gcloud(chunk, api_key, voice_name)
+                _log(f"Using gcloud ({voice_name} @ {rate:.2f}x), {len(audio_bytes)} bytes")
+            except Exception as exc:
+                _log(f"gcloud failed ({type(exc).__name__}: {exc}), falling back to Out Loud")
+                audio_bytes = None
+        else:
+            _log("No API key found, falling back to Out Loud")
+
+        if audio_bytes is None:
+            audio_suffix = ".wav"
+            try:
+                audio_bytes = synthesize_out_loud(chunk)
+                _log(f"Using Out Loud ({OUT_LOUD_VOICE} @ {rate:.2f}x), {len(audio_bytes)} bytes")
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                _log(f"Out Loud failed: {exc}")
+                print(f"TTS error (Out Loud fallback failed): {exc}", file=sys.stderr)
+                subprocess.run(["/usr/bin/say", f"TTS error: {exc}"], check=False)
+                return 1
+
+        if use_app_player:
+            enqueue_audio(audio_bytes, idx, batch_id)
+        else:
+            rc = play_audio(audio_bytes, suffix=audio_suffix, rate=rate)
+            if rc != 0:
+                break
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

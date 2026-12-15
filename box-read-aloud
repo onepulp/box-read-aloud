@@ -1,0 +1,25 @@
+#!/bin/zsh
+
+# Silent drag-a-box screen reader:
+# 1. Stops any active playback
+# 2. Captures interactive selection silently (-x disables shutter click)
+# 3. Extracts text via Apple Vision OCR (box-ocr)
+# 4. Speaks via box-read-tts (Google Cloud Chirp 3 HD or Out Loud fallback)
+
+/usr/bin/killall afplay 2>/dev/null
+
+TMP_IMG=$(/usr/bin/mktemp /tmp/box_read_XXXXXX.png)
+trap 'rm -f "$TMP_IMG"' EXIT
+
+# -i: interactive selection, -x: no shutter sound
+/usr/sbin/screencapture -i -x "$TMP_IMG"
+if [[ ! -s "$TMP_IMG" ]]; then
+  exit 0
+fi
+
+OCR_TEXT=$(/Users/onepulp/.local/bin/box-ocr "$TMP_IMG")
+if [[ -z "${OCR_TEXT// /}" ]]; then
+  exit 0
+fi
+
+/Users/onepulp/.local/bin/box-read-tts "$OCR_TEXT"

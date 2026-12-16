@@ -572,21 +572,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
         stopSpeaking()
         // Prompt for Accessibility if not yet trusted (required for CGEvent Cmd+C)
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        guard AXIsProcessTrustedWithOptions(options) else { return }
-
-        // Simulate Cmd+C in the currently focused application
-        if let src = CGEventSource(stateID: .hidSystemState),
-           let keyDown = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
-           let keyUp = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false) {
-            keyDown.flags = .maskCommand
-            keyUp.flags = .maskCommand
-            keyDown.post(tap: .cghidEventTap)
-            keyUp.post(tap: .cghidEventTap)
+        guard AXIsProcessTrustedWithOptions(options) else {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+            task.arguments = ["Please enable BoxReadAloud in Accessibility settings."]
+            try? task.run()
+            return
         }
 
-        // Wait briefly for the target app to populate the pasteboard, then read it
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.readClipboard()
+        // Wait briefly for menu to close and hotkey modifiers (e.g. Option/Shift) to be released
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            // Use .privateState so physically held modifier keys don't corrupt Cmd+C
+            if let src = CGEventSource(stateID: .privateState),
+               let keyDown = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
+               let keyUp = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false) {
+                keyDown.flags = .maskCommand
+                keyUp.flags = .maskCommand
+                keyDown.post(tap: .cghidEventTap)
+                keyUp.post(tap: .cghidEventTap)
+            }
+
+            // Wait briefly for the target app to populate the pasteboard, then read it
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.readClipboard()
+            }
         }
     }
 

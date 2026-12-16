@@ -1,11 +1,26 @@
 import Cocoa
 import Carbon.HIToolbox
 import AVFoundation
+import ApplicationServices
 
 enum PlaybackState {
     case idle
     case playing
     case paused
+}
+
+enum QuickActionKind: String, CaseIterable {
+    case boxRead = "boxRead"
+    case clipboard = "clipboard"
+    case copyAndRead = "copyAndRead"
+
+    var label: String {
+        switch self {
+        case .boxRead: return "Read Box Aloud"
+        case .clipboard: return "Read Clipboard"
+        case .copyAndRead: return "Copy & Read Selection"
+        }
+    }
 }
 
 class ShortcutRecorderWindow: NSWindow {
@@ -41,7 +56,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private var playbackState: PlaybackState = .idle
-    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyRefs: [UInt32: EventHotKeyRef] = [:]
     private var handlerInstalled = false
     private var recorderWindow: ShortcutRecorderWindow?
 
@@ -49,12 +64,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
     private var currentFileURL: URL?
 
     private let ttsRunner = "\(NSHomeDirectory())/.local/bin/box-read-aloud"
+    private let ttsBin = "\(NSHomeDirectory())/.local/bin/box-read-tts"
     private let queueDir = "/tmp/box_read_queue"
     private let keychainService = "box-read-aloud-gcloud-tts"
-    private let keyCodePref = "hotKeyCode"
-    private let modsPref = "hotKeyModifiers"
+
     private let speedPref = "speakingRate"
     private let voicePref = "gcloudVoice"
+    private let leftClickOpensMenuPref = "leftClickOpensMenu"
+    private let quickActionPref = "quickActionKind"
+
+    // Hotkey IDs: 1 = BoxRead, 2 = Clipboard, 3 = CopyAndRead
+    private let hotKeyBoxID: UInt32 = 1
+    private let hotKeyClipID: UInt32 = 2
+    private let hotKeyCopyID: UInt32 = 3
 
     private let availableSpeeds: [(String, Double)] = [
         ("0.75x (Slow)", 0.75),
@@ -76,14 +98,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
         ("Orus (Male)", "en-US-Chirp3-HD-Orus"),
     ]
 
-    private var currentKeyCode: UInt32 {
-        let val = UserDefaults.standard.object(forKey: keyCodePref) as? UInt32
-        return val ?? UInt32(kVK_ANSI_R)
+    private var leftClickOpensMenu: Bool {
+        UserDefaults.standard.bool(forKey: leftClickOpensMenuPref)
     }
 
-    private var currentMods: UInt32 {
-        let val = UserDefaults.standard.object(forKey: modsPref) as? UInt32
-        return val ?? UInt32(optionKey | shiftKey)
+    private var quickAction: QuickActionKind {
+        let raw = UserDefaults.standard.string(forKey: quickActionPref) ?? QuickActionKind.boxRead.rawValue
+        return QuickActionKind(rawValue: raw) ?? .boxRead
     }
 
     private var currentSpeed: Double {
@@ -93,6 +114,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
 
     private var currentVoice: String {
         return UserDefaults.standard.string(forKey: voicePref) ?? "en-US-Chirp3-HD-Aoede"
+    }
+
+    private func hotKeyPrefKeys(for id: UInt32) -> (code: String, mods: String, defCode: UInt32, defMods: UInt32) {
+        switch id {
+        case hotKeyClipID:
+            return ("hotKeyClipCode", "hotKeyClipMods", UInt32(kVK_ANSI_C), UInt32(optionKey | shiftKey))
+        case hotKeyCopyID:
+            return ("hotKeyCopyCode", "hotKeyCopyMods", UInt32(kVK_ANSI_X), UInt32(optionKey | shiftKey))
+        default:
+            // Preserve existing user preference keys for Box Read Aloud
+            return ("hotKeyCode", "hotKeyModifiers", UInt32(kVK_ANSI_R), UInt32(optionKey | shiftKey))
+        }
+    }
+
+    private func getHotKey(id: UInt32) -> (keyCode: UInt32, modifiers: UInt32) {
+        let info = hotKeyPrefKeys(for: id)
+        let code = (UserDefaults.standard.object(forKey: info.code) as? UInt32) ?? info.defCode
+        let mods = (UserDefaults.standard.object(forKey: info.mods) as? UInt32) ?? info.defMods
+        return (code, mods)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -110,7 +150,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
             button.title = ""
         }
 
-        registerGlobalHotKey(keyCode: currentKeyCode, modifiers: currentMods)
+        registerAllHotKeys()
         updateStatus()
         timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             self?.pollQueueAndStatus()
@@ -155,12 +195,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
         updateStatus()
     }
 
-    private func registerGlobalHotKey(keyCode: UInt32, modifiers: UInt32) {
-        if let existing = hotKeyRef {
-            UnregisterEventHotKey(existing)
-            hotKeyRef = nil
-        }
-
+    private func registerAllHotKeys() {
         if !handlerInstalled {
             var eventSpec = EventTypeSpec(
                 eventClass: OSType(kEventClassKeyboard),
@@ -169,11 +204,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
             let selfPtr = Unmanaged.passUnretained(self).toOpaque()
             InstallEventHandler(
                 GetApplicationEventTarget(),
-                { _, _, userData in
-                    guard let userData = userData else { return noErr }
+                { _, eventRef, userData in
+                    guard let userData = userData, let eventRef = eventRef else { return noErr }
+                    var hkID = EventHotKeyID()
+                    GetEventParameter(
+                        eventRef,
+                        EventParamName(kEventParamDirectObject),
+                        EventParamType(typeEventHotKeyID),
+                        nil,
+                        MemoryLayout<EventHotKeyID>.size,
+                        nil,
+                        &hkID
+                    )
                     let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
                     DispatchQueue.main.async {
-                        delegate.togglePrimaryAction()
+                        delegate.handleHotKey(id: hkID.id)
                     }
                     return noErr
                 },
@@ -185,75 +230,186 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
             handlerInstalled = true
         }
 
-        let hotKeyID = EventHotKeyID(signature: OSType(0x42524144), id: 1) // 'BRAD'
+        for id in [hotKeyBoxID, hotKeyClipID, hotKeyCopyID] {
+            let hk = getHotKey(id: id)
+            registerHotKey(id: id, keyCode: hk.keyCode, modifiers: hk.modifiers)
+        }
+    }
+
+    private func registerHotKey(id: UInt32, keyCode: UInt32, modifiers: UInt32) {
+        if let existing = hotKeyRefs[id] {
+            UnregisterEventHotKey(existing)
+            hotKeyRefs[id] = nil
+        }
+        var ref: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(signature: OSType(0x42524144), id: id)
         RegisterEventHotKey(
             keyCode,
             modifiers,
             hotKeyID,
             GetApplicationEventTarget(),
             0,
-            &hotKeyRef
+            &ref
         )
+        if let ref = ref {
+            hotKeyRefs[id] = ref
+        }
     }
 
-    private func togglePrimaryAction() {
+    private func handleHotKey(id: UInt32) {
+        switch id {
+        case hotKeyClipID:
+            readClipboard()
+        case hotKeyCopyID:
+            copyAndReadSelection()
+        default:
+            togglePauseOrRun(.boxRead)
+        }
+    }
+
+    private func togglePauseOrRun(_ action: QuickActionKind) {
         switch currentPlaybackState() {
         case .playing:
             pauseSpeaking()
         case .paused:
             resumeSpeaking()
         case .idle:
+            runQuickAction(action)
+        }
+    }
+
+    private func runQuickAction(_ action: QuickActionKind) {
+        switch action {
+        case .boxRead:
             startReading()
+        case .clipboard:
+            readClipboard()
+        case .copyAndRead:
+            copyAndReadSelection()
         }
     }
 
     @objc private func handleClick(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else { return }
+        let isRightClick = event.type == .rightMouseUp || event.modifierFlags.contains(.control)
 
-        if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
-            showContextMenu()
+        if leftClickOpensMenu {
+            if isRightClick {
+                togglePauseOrRun(quickAction)
+            } else {
+                showContextMenu()
+            }
         } else {
-            togglePrimaryAction()
+            if isRightClick {
+                showContextMenu()
+            } else {
+                togglePauseOrRun(quickAction)
+            }
         }
     }
 
     private func showContextMenu() {
         let menu = NSMenu()
-        let shortcutStr = formatHotKey(keyCode: currentKeyCode, modifiers: currentMods)
-        let stateNow = currentPlaybackState()
+        let boxHK = getHotKey(id: hotKeyBoxID)
+        let clipHK = getHotKey(id: hotKeyClipID)
+        let copyHK = getHotKey(id: hotKeyCopyID)
 
+        let boxStr = formatHotKey(keyCode: boxHK.keyCode, modifiers: boxHK.modifiers)
+        let clipStr = formatHotKey(keyCode: clipHK.keyCode, modifiers: clipHK.modifiers)
+        let copyStr = formatHotKey(keyCode: copyHK.keyCode, modifiers: copyHK.modifiers)
+
+        let stateNow = currentPlaybackState()
         switch stateNow {
         case .playing:
-            let pauseItem = NSMenuItem(title: "Pause (\(shortcutStr))", action: #selector(pauseSpeakingAction), keyEquivalent: "")
+            let pauseItem = NSMenuItem(title: "Pause", action: #selector(pauseSpeakingAction), keyEquivalent: "")
             pauseItem.target = self
             menu.addItem(pauseItem)
 
             let stopItem = NSMenuItem(title: "Stop Audio", action: #selector(stopSpeakingAction), keyEquivalent: "")
             stopItem.target = self
             menu.addItem(stopItem)
+            menu.addItem(NSMenuItem.separator())
 
         case .paused:
-            let resumeItem = NSMenuItem(title: "Resume (\(shortcutStr))", action: #selector(resumeSpeakingAction), keyEquivalent: "")
+            let resumeItem = NSMenuItem(title: "Resume", action: #selector(resumeSpeakingAction), keyEquivalent: "")
             resumeItem.target = self
             menu.addItem(resumeItem)
 
             let stopItem = NSMenuItem(title: "Stop Audio", action: #selector(stopSpeakingAction), keyEquivalent: "")
             stopItem.target = self
             menu.addItem(stopItem)
+            menu.addItem(NSMenuItem.separator())
 
         case .idle:
-            let readItem = NSMenuItem(title: "Read Box Aloud (\(shortcutStr))", action: #selector(startReadingAction), keyEquivalent: "")
-            readItem.target = self
-            menu.addItem(readItem)
-
-            let clipItem = NSMenuItem(title: "Read Clipboard", action: #selector(readClipboardAction), keyEquivalent: "")
-            clipItem.target = self
-            menu.addItem(clipItem)
+            break
         }
+
+        // 1. Read Box Aloud + shortcut changer underneath
+        let readItem = NSMenuItem(title: "Read Box Aloud (\(boxStr))", action: #selector(startReadingAction), keyEquivalent: "")
+        readItem.target = self
+        menu.addItem(readItem)
+
+        let changeBoxHK = NSMenuItem(title: "Change Shortcut…", action: #selector(openShortcutRecorder(_:)), keyEquivalent: "")
+        changeBoxHK.target = self
+        changeBoxHK.tag = Int(hotKeyBoxID)
+        changeBoxHK.indentationLevel = 1
+        menu.addItem(changeBoxHK)
+
+        // 2. Read Clipboard + shortcut changer underneath
+        let clipItem = NSMenuItem(title: "Read Clipboard (\(clipStr))", action: #selector(readClipboardAction), keyEquivalent: "")
+        clipItem.target = self
+        menu.addItem(clipItem)
+
+        let changeClipHK = NSMenuItem(title: "Change Shortcut…", action: #selector(openShortcutRecorder(_:)), keyEquivalent: "")
+        changeClipHK.target = self
+        changeClipHK.tag = Int(hotKeyClipID)
+        changeClipHK.indentationLevel = 1
+        menu.addItem(changeClipHK)
+
+        // 3. Copy & Read Selection + shortcut changer underneath
+        let copyItem = NSMenuItem(title: "Copy & Read Selection (\(copyStr))", action: #selector(copyAndReadAction), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        let changeCopyHK = NSMenuItem(title: "Change Shortcut…", action: #selector(openShortcutRecorder(_:)), keyEquivalent: "")
+        changeCopyHK.target = self
+        changeCopyHK.tag = Int(hotKeyCopyID)
+        changeCopyHK.indentationLevel = 1
+        menu.addItem(changeCopyHK)
 
         menu.addItem(NSMenuItem.separator())
 
-        // Speed submenu (applies live while playing!)
+        // Click Behavior submenu
+        let clickMenu = NSMenu()
+        let leftActionItem = NSMenuItem(title: "Left-Click: Quick Action  |  Right-Click: Menu", action: #selector(setLeftClickAction), keyEquivalent: "")
+        leftActionItem.target = self
+        leftActionItem.state = leftClickOpensMenu ? .off : .on
+        clickMenu.addItem(leftActionItem)
+
+        let leftMenuItem = NSMenuItem(title: "Left-Click: Menu  |  Right-Click: Quick Action", action: #selector(setLeftClickMenu), keyEquivalent: "")
+        leftMenuItem.target = self
+        leftMenuItem.state = leftClickOpensMenu ? .on : .off
+        clickMenu.addItem(leftMenuItem)
+
+        clickMenu.addItem(NSMenuItem.separator())
+        let headerItem = NSMenuItem(title: "One-Click Action:", action: nil, keyEquivalent: "")
+        headerItem.isEnabled = false
+        clickMenu.addItem(headerItem)
+
+        let activeQuick = quickAction
+        for kind in QuickActionKind.allCases {
+            let item = NSMenuItem(title: kind.label, action: #selector(selectQuickAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = kind.rawValue
+            item.state = (kind == activeQuick) ? .on : .off
+            clickMenu.addItem(item)
+        }
+
+        let clickRoot = NSMenuItem(title: "Click Behavior: \(activeQuick.label)", action: nil, keyEquivalent: "")
+        clickRoot.submenu = clickMenu
+        menu.addItem(clickRoot)
+
+        // Speed submenu
         let speedMenu = NSMenu()
         let activeSpeed = currentSpeed
         for (label, val) in availableSpeeds {
@@ -286,10 +442,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
         voiceRoot.submenu = voiceMenu
         menu.addItem(voiceRoot)
 
-        let changeShortcutItem = NSMenuItem(title: "Change Shortcut…", action: #selector(openShortcutRecorder), keyEquivalent: "")
-        changeShortcutItem.target = self
-        menu.addItem(changeShortcutItem)
-
         menu.addItem(NSMenuItem.separator())
 
         let cloudActive = hasGCloudKey()
@@ -315,6 +467,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
         statusItem.menu = nil
     }
 
+    @objc private func setLeftClickAction() {
+        UserDefaults.standard.set(false, forKey: leftClickOpensMenuPref)
+    }
+
+    @objc private func setLeftClickMenu() {
+        UserDefaults.standard.set(true, forKey: leftClickOpensMenuPref)
+    }
+
+    @objc private func selectQuickAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        UserDefaults.standard.set(raw, forKey: quickActionPref)
+    }
+
     @objc private func selectSpeed(_ sender: NSMenuItem) {
         guard let rate = sender.representedObject as? Double else { return }
         UserDefaults.standard.set(rate, forKey: speedPref)
@@ -328,30 +493,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
         UserDefaults.standard.set(voiceId, forKey: voicePref)
     }
 
-    @objc private func openShortcutRecorder() {
-        let currentStr = formatHotKey(keyCode: currentKeyCode, modifiers: currentMods)
+    @objc private func openShortcutRecorder(_ sender: NSMenuItem) {
+        let hkID = UInt32(sender.tag)
+        let currentHK = getHotKey(id: hkID)
+        let currentStr = formatHotKey(keyCode: currentHK.keyCode, modifiers: currentHK.modifiers)
+        let actionTitle: String
+        switch hkID {
+        case hotKeyClipID: actionTitle = "Read Clipboard"
+        case hotKeyCopyID: actionTitle = "Copy & Read Selection"
+        default: actionTitle = "Read Box Aloud"
+        }
+
         let win = ShortcutRecorderWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 120),
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 120),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
-        win.title = "BoxReadAloud Shortcut"
+        win.title = "\(actionTitle) Shortcut"
         win.isReleasedWhenClosed = false
         win.level = .floating
         win.center()
 
-        let label = NSTextField(labelWithString: "Press your new shortcut now\n(current: \(currentStr)  •  Esc to cancel)")
+        let label = NSTextField(labelWithString: "Press new shortcut for \(actionTitle)\n(current: \(currentStr)  •  Esc to cancel)")
         label.alignment = .center
-        label.font = NSFont.systemFont(ofSize: 14, weight: .medium)
-        label.frame = NSRect(x: 20, y: 35, width: 300, height: 50)
+        label.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        label.frame = NSRect(x: 20, y: 35, width: 320, height: 50)
         win.contentView?.addSubview(label)
 
         win.onRecord = { [weak self] keyCode, mods in
             guard let self = self else { return }
-            UserDefaults.standard.set(keyCode, forKey: self.keyCodePref)
-            UserDefaults.standard.set(mods, forKey: self.modsPref)
-            self.registerGlobalHotKey(keyCode: keyCode, modifiers: mods)
+            let info = self.hotKeyPrefKeys(for: hkID)
+            UserDefaults.standard.set(keyCode, forKey: info.code)
+            UserDefaults.standard.set(mods, forKey: info.mods)
+            self.registerHotKey(id: hkID, keyCode: keyCode, modifiers: mods)
         }
 
         recorderWindow = win
@@ -361,14 +536,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
     }
 
     @objc private func noopAction() {}
+
     @objc private func openOutLoudAction() {
         let homeApp = URL(fileURLWithPath: "\(NSHomeDirectory())/Applications/Out Loud.app")
         let sysApp = URL(fileURLWithPath: "/Applications/Out Loud.app")
         let url = FileManager.default.fileExists(atPath: homeApp.path) ? homeApp : sysApp
         NSWorkspace.shared.open(url)
     }
+
     @objc private func startReadingAction() { startReading() }
     @objc private func readClipboardAction() { readClipboard() }
+    @objc private func copyAndReadAction() { copyAndReadSelection() }
     @objc private func pauseSpeakingAction() { pauseSpeaking() }
     @objc private func resumeSpeakingAction() { resumeSpeaking() }
     @objc private func stopSpeakingAction() { stopSpeaking() }
@@ -378,7 +556,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
         stopSpeaking()
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        task.arguments = ["-c", "\(ttsRunner) >/dev/null 2>&1 &"]
+        task.arguments = ["-c", "\"\(ttsRunner)\" >/dev/null 2>&1 &"]
         try? task.run()
     }
 
@@ -386,8 +564,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, AVAudioPlayerDelegate {
         stopSpeaking()
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        task.arguments = ["-c", "\"\(NSHomeDirectory())/.local/bin/box-read-tts\" \"$(/usr/bin/pbpaste)\" >/dev/null 2>&1 &"]
+        task.arguments = ["-c", "\"\(ttsBin)\" \"$(/usr/bin/pbpaste)\" >/dev/null 2>&1 &"]
         try? task.run()
+    }
+
+    private func copyAndReadSelection() {
+        stopSpeaking()
+        // Prompt for Accessibility if not yet trusted (required for CGEvent Cmd+C)
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        guard AXIsProcessTrustedWithOptions(options) else { return }
+
+        // Simulate Cmd+C in the currently focused application
+        if let src = CGEventSource(stateID: .hidSystemState),
+           let keyDown = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
+           let keyUp = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false) {
+            keyDown.flags = .maskCommand
+            keyUp.flags = .maskCommand
+            keyDown.post(tap: .cghidEventTap)
+            keyUp.post(tap: .cghidEventTap)
+        }
+
+        // Wait briefly for the target app to populate the pasteboard, then read it
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.readClipboard()
+        }
     }
 
     private func pauseSpeaking() {

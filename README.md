@@ -7,12 +7,13 @@ A lightweight, native macOS drag-a-box AI screen reader. Select any region on yo
 - **Silent Drag-a-Box Capture**: Uses `screencapture -i -x` so there is no camera shutter click or Shortcuts chime.
 - **Native Apple Vision OCR**: Extracts text on-device using `VNRecognizeTextRequest` (accurate mode with language correction—the same engine behind macOS Live Text).
 - **1-Click Native Menu Bar App (`BoxReadAloud.app`)**:
-  - **Left-click** (or press your global hotkey) to start a capture, **pause** mid-sentence, or **resume** cleanly.
+  - **Quick Action** (left-click by default, or swap with right-click in **Click Behavior ▸**): trigger your chosen default action (**Read Box Aloud**, **Read Clipboard**, or **Copy & Read Selection**), **pause** mid-sentence, or **resume** cleanly.
   - **Stop Audio** in the dropdown to stop playback and clear any remaining chunks.
+- **Copy & Read Selection**: Simulates `⌘C` on any highlighted text and immediately reads the clipboard.
 - **Live Speed Control (`0.75x` – `2.0x`)**: Uses `AVAudioPlayer` (`enableRate = true`) so changing playback speed takes effect **immediately mid-sentence** without restarting.
 - **Chirp 3 HD Voice Switcher**: Switch between 8 Google Cloud Chirp 3 HD voices (`Aoede`, `Kore`, `Leda`, `Zephyr`, `Puck`, `Charon`, `Fenrir`, `Orus`) right from the menu bar.
 - **Read Clipboard**: Read long multi-page articles or documents copied with `⌘C` without screenshotting page by page.
-- **Customizable Global Hotkey**: Defaults to `⌥⇧R`, with a built-in **Change Shortcut…** recorder window.
+- **Per-Action Customizable Global Hotkeys**: Independent hotkeys for **Read Box Aloud** (`⌥⇧R`), **Read Clipboard** (`⌥⇧C`), and **Copy & Read Selection** (`⌥⇧X`), each with its own **Change Shortcut…** recorder right underneath it in the menu.
 - **Secure Keychain Storage**: Stores the Google Cloud API key in macOS Keychain (`box-read-aloud-gcloud-tts`)—no plaintext secrets on disk.
 - **Automatic Offline Fallback**: Automatically falls back to local Out Loud (`http://127.0.0.1:51730/api/v1/audio/speech`) when offline, with a menu bar status indicator and 1-click launcher.
 

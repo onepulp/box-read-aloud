@@ -54,3 +54,9 @@ security add-generic-password -U -a "$USER" -s "box-read-aloud-gcloud-tts" -w "Y
 # 4. Launch
 open /Applications/BoxReadAloud.app
 ```
+
+## Permissions
+
+- **Screen Recording**: Required for **Read Box Aloud** (`screencapture -i -x`). macOS will prompt on your first capture.
+- **System & App Protection Overrides** *(or **Accessibility** on older macOS)*: Required for **Copy & Read Selection** so `BoxReadAloud.app` can send `⌘C` to the active app. Enable it under **System Settings → Privacy & Security → System & App Protection Overrides** (or **Accessibility**).
+
